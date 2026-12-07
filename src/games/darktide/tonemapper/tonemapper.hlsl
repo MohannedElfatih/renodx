@@ -135,13 +135,28 @@ cbuffer global_viewport : register(b0) {
 };
 #endif
 
+// Game 1.14 inserted fog_global_diffuse_map_enabled at c005.y, which moved the
+// tonemap fields down by one register.
+#ifndef TONEMAPPER_ENVIRONMENT_VERSION
+#define TONEMAPPER_ENVIRONMENT_VERSION 113
+#endif
+
 cbuffer global_environment_settings : register(TONEMAPPER_ENVIRONMENT_REGISTER) {
+#if TONEMAPPER_ENVIRONMENT_VERSION >= 114
+  float tonemap_use_custom : packoffset(c022.w);
+  float tonemap_slope : packoffset(c023.x);
+  float tonemap_toe : packoffset(c023.y);
+  float tonemap_shoulder : packoffset(c023.z);
+  float tonemap_black_clip : packoffset(c023.w);
+  float tonemap_white_clip : packoffset(c024.x);
+#else
   float tonemap_use_custom : packoffset(c021.w);
   float tonemap_slope : packoffset(c022.x);
   float tonemap_toe : packoffset(c022.y);
   float tonemap_shoulder : packoffset(c022.z);
   float tonemap_black_clip : packoffset(c022.w);
   float tonemap_white_clip : packoffset(c023.x);
+#endif
 };
 
 cbuffer c0 : register(TONEMAPPER_CONSTANTS_REGISTER) {
