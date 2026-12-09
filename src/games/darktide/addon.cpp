@@ -11,10 +11,16 @@
 #include <deps/imgui/imgui.h>
 #include <include/reshade.hpp>
 
+#include <d3d12.h>
+
 #include <algorithm>
+#include <atomic>
 #include <format>
+#include <mutex>
 #include <shared_mutex>
 #include <span>
+#include <string>
+#include <unordered_map>
 #include <unordered_set>
 
 #include <embed/shaders.h>
@@ -434,6 +440,143 @@ void OnPresetOff() {
 
 bool fired_on_init_swapchain = false;
 
+// The engine always creates its swap chain through AMD's FSR frame generation wrapper, whether
+// frame generation is enabled or not. The wrapper gives the game "replacement" buffers created
+// in the format of the real swap chain and copies them into the real back buffer on present.
+// Where Streamline's DLSS-G swap chain sits below the wrapper those buffers stay R8G8B8A8 and
+// the generic clone rules catch them. Without it they are R10G10B10A2, because the real swap
+// chain was upgraded: the game then renders into 10 bits, and the wrapper's copy into the FP16
+// clone of the real back buffer is dropped as a format mismatch, which leaves the screen black.
+// Give those buffers the same FP16 clone as the swap chain's own buffers.
+namespace fsr_swapchain_buffers {
+
+constexpr uint32_t MAX_UNNAMED_CHECKS = 8;
+
+std::mutex mutex;
+// <resource handle, view creations seen while the buffer had no debug name>
+std::unordered_map<uint64_t, uint32_t> candidates;
+std::atomic_uint32_t candidate_count = 0;
+
+bool IsWrapperFormat(reshade::api::format format) {
+  return format == reshade::api::format::r10g10b10a2_unorm
+         || format == reshade::api::format::r10g10b10a2_typeless;
+}
+
+bool IsGameBackBufferViewFormat(reshade::api::format format) {
+  return format == reshade::api::format::r8g8b8a8_unorm
+         || format == reshade::api::format::r8g8b8a8_unorm_srgb
+         || format == reshade::api::format::r8g8b8a8_typeless;
+}
+
+std::string GetDebugName(reshade::api::resource resource) {
+  // WKPDID_D3DDebugObjectNameW, set by ID3D12Object::SetName
+  static constexpr GUID DEBUG_OBJECT_NAME_W = {0x4cca5fd8, 0x921f, 0x42c8, {0x85, 0x66, 0x70, 0xca, 0xf2, 0xa9, 0xb7, 0x41}};
+  auto* native = reinterpret_cast<ID3D12Object*>(static_cast<uintptr_t>(resource.handle));  // NOLINT(performance-no-int-to-ptr)
+  wchar_t buffer[128] = {};
+  UINT size = sizeof(buffer) - sizeof(wchar_t);
+  if (FAILED(native->GetPrivateData(DEBUG_OBJECT_NAME_W, &size, buffer))) return "";
+  std::string name;
+  for (const wchar_t character : buffer) {
+    if (character == L'\0') break;
+    name += (character < 0x80) ? static_cast<char>(character) : '?';
+  }
+  return name;
+}
+
+void OnInitResource(
+    reshade::api::device* device,
+    const reshade::api::resource_desc& desc,
+    const reshade::api::subresource_data* initial_data,
+    reshade::api::resource_usage initial_state,
+    reshade::api::resource resource) {
+  if (desc.type != reshade::api::resource_type::texture_2d) return;
+  if (!IsWrapperFormat(desc.texture.format)) return;
+  if (device->get_api() != reshade::api::device_api::d3d12) return;
+
+  auto* data = renodx::utils::data::Get<renodx::mods::swapchain::DeviceData>(device);
+  if (data == nullptr) return;
+  {
+    const std::shared_lock lock(data->mutex);
+    const auto& swapchain_desc = data->primary_swapchain_resource_desc;
+    if (swapchain_desc.type == reshade::api::resource_type::unknown) return;
+    if (!IsWrapperFormat(swapchain_desc.texture.format)) return;
+    if (desc.texture.width != swapchain_desc.texture.width
+        || desc.texture.height != swapchain_desc.texture.height) return;
+  }
+
+  const std::unique_lock lock(mutex);
+  candidates[resource.handle] = 0u;
+  candidate_count = static_cast<uint32_t>(candidates.size());
+}
+
+void OnDestroyResource(reshade::api::device* device, reshade::api::resource resource) {
+  if (candidate_count == 0u) return;
+  const std::unique_lock lock(mutex);
+  if (candidates.erase(resource.handle) != 0u) {
+    candidate_count = static_cast<uint32_t>(candidates.size());
+  }
+}
+
+// Runs before the resource upgrade handler, which reads the clone target set here.
+bool OnCreateResourceView(
+    reshade::api::device* device,
+    reshade::api::resource resource,
+    reshade::api::resource_usage usage_type,
+    reshade::api::resource_view_desc& desc) {
+  if (candidate_count == 0u) return false;
+  if (resource.handle == 0u) return false;
+  {
+    const std::unique_lock lock(mutex);
+    if (!candidates.contains(resource.handle)) return false;
+  }
+
+  const auto name = GetDebugName(resource);
+  const bool is_named_wrapper_buffer = name.starts_with("AMD FSR ");
+  const bool is_unnamed_back_buffer_view = name.empty() && IsGameBackBufferViewFormat(desc.format);
+  const bool is_wrapper_buffer = is_named_wrapper_buffer || is_unnamed_back_buffer_view;
+
+  {
+    const std::unique_lock lock(mutex);
+    auto it = candidates.find(resource.handle);
+    if (it == candidates.end()) return false;
+    // An unnamed buffer may still get a view that identifies it.
+    const bool keep_watching = !is_wrapper_buffer && name.empty() && (++it->second < MAX_UNNAMED_CHECKS);
+    if (!keep_watching) {
+      candidates.erase(it);
+      candidate_count = static_cast<uint32_t>(candidates.size());
+    }
+  }
+  if (!is_wrapper_buffer) return false;
+
+  auto* data = renodx::utils::data::Get<renodx::mods::swapchain::DeviceData>(device);
+  if (data == nullptr) return false;
+  if (!renodx::mods::swapchain::use_resource_cloning || data->swap_chain_proxy_pixel_shader.empty()) return false;
+
+  bool applied = false;
+  reshade::api::resource_desc resource_desc = {};
+  renodx::utils::resource::UpdateResourceInfo(resource, [&](renodx::utils::resource::ResourceInfo* info) {
+    if (info->destroyed || info->is_swap_chain || info->is_clone) return;
+    if (info->clone_target != nullptr || info->upgrade_target != nullptr) return;
+    info->clone_target = &data->swap_chain_clone_info;
+    info->clone_enabled = true;
+    info->clone_can_deactivate = false;
+    resource_desc = info->desc;
+    applied = true;
+  });
+  if (!applied) return false;
+
+  std::stringstream s;
+  s << "FSR swap chain wrapper buffer " << PRINT_PTR(resource.handle);
+  s << " (" << (name.empty() ? "unnamed" : name.c_str());
+  s << ", " << resource_desc.texture.width << "x" << resource_desc.texture.height;
+  s << ", " << resource_desc.texture.format;
+  s << ") now renders through an FP16 clone like the swap chain buffers";
+  reshade::log::message(reshade::log::level::info, s.str().c_str());
+  return false;
+}
+
+}  // namespace fsr_swapchain_buffers
+
 void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   if (fired_on_init_swapchain) return;
   fired_on_init_swapchain = true;
@@ -454,6 +597,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     case DLL_PROCESS_ATTACH:
       if (!reshade::register_addon(h_module)) return FALSE;
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
+      // Must be registered before the swapchain mod so it runs ahead of the resource upgrade handlers.
+      reshade::register_event<reshade::addon_event::init_resource>(fsr_swapchain_buffers::OnInitResource);
+      reshade::register_event<reshade::addon_event::destroy_resource>(fsr_swapchain_buffers::OnDestroyResource);
+      reshade::register_event<reshade::addon_event::create_resource_view>(fsr_swapchain_buffers::OnCreateResourceView);
       // Dump tonemappers
       // reshade::register_event<reshade::addon_event::draw>(OnDraw);
       // reshade::register_event<reshade::addon_event::draw_indexed>(OnDrawIndexed);
@@ -505,6 +652,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       break;
     case DLL_PROCESS_DETACH:
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
+      reshade::unregister_event<reshade::addon_event::init_resource>(fsr_swapchain_buffers::OnInitResource);
+      reshade::unregister_event<reshade::addon_event::destroy_resource>(fsr_swapchain_buffers::OnDestroyResource);
+      reshade::unregister_event<reshade::addon_event::create_resource_view>(fsr_swapchain_buffers::OnCreateResourceView);
       // reshade::unregister_event<reshade::addon_event::draw>(OnDraw);
       // reshade::unregister_event<reshade::addon_event::draw_indexed>(OnDrawIndexed);
       // reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(OnDrawOrDispatchIndirect);
